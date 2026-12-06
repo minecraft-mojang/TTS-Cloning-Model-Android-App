@@ -1,0 +1,54 @@
+name: Build APK from zip
+on:
+  workflow_dispatch: {}
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the uploaded source
+        run: |
+          ZIP=$(ls *.zip | head -1)
+          echo "Using $ZIP"
+          mkdir -p /tmp/proj
+          unzip -q "$ZIP" -d /tmp/proj
+          ROOT=$(dirname "$(find /tmp/proj -name settings.gradle.kts | head -1)")
+          echo "Project root: $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Fetch sherpa-onnx native libs and Kotlin API
+        run: |
+          TAG=$(gh release view --repo k2-fsa/sherpa-onnx --json tagName -q .tagName)
+          echo "sherpa-onnx $TAG"
+          mkdir -p /tmp/sh/x
+          gh release download "$TAG" --repo k2-fsa/sherpa-onnx --pattern '*-android.tar.bz2' --dir /tmp/sh
+          tar xjf /tmp/sh/*-android.tar.bz2 -C /tmp/sh/x
+          J=$(find /tmp/sh/x -type d -name jniLibs | head -1)
+          mkdir -p "$ROOT/app/src/main/jniLibs"
+          cp -r "$J"/* "$ROOT/app/src/main/jniLibs/"
+          git clone --depth 1 --branch "$TAG" https://github.com/k2-fsa/sherpa-onnx /tmp/sherpa-src
+          mkdir -p "$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx"
+          cp /tmp/sherpa-src/sherpa-onnx/kotlin-api/*.kt "$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx/"
+
+      - name: Build debug APK
+        working-directory: ${{ env.ROOT }}
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyVoiceTTS-apk
+          path: ${{ env.ROOT }}/app/build/outputs/apk/debug/app-debug.apk
+          

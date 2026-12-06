@@ -10,14 +10,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip the uploaded source
+      - name: Unzip the newest uploaded source
         run: |
-          ZIP=$(ls *.zip | head -1)
+          ZIP=$(ls -t *.zip | head -1)
           echo "Using $ZIP"
           mkdir -p /tmp/proj
           unzip -q "$ZIP" -d /tmp/proj
           ROOT=$(dirname "$(find /tmp/proj -name settings.gradle.kts | head -1)")
-          echo "Project root: $ROOT"
           echo "ROOT=$ROOT" >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@v4
@@ -44,8 +43,30 @@ jobs:
           cp /tmp/sherpa-src/sherpa-onnx/kotlin-api/*.kt "$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx/"
 
       - name: Build debug APK
+        id: build
+        continue-on-error: true
         working-directory: ${{ env.ROOT }}
-        run: gradle :app:assembleDebug --no-daemon
+        run: |
+          gradle :app:assembleDebug --no-daemon --console=plain 2>&1 | tee /tmp/build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Report (screenshot this step)
+        if: always()
+        run: |
+          D="$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx"
+          echo "===== TTS MODELS THAT SUPPORT VOICE CLONING ====="
+          gh release view tts-models --repo k2-fsa/sherpa-onnx --json assets -q '.assets[].name' | grep -iE 'zipvoice|pocket|f5|cosy|qwen|clone|zero|chatter|xtts' | head -30
+          echo "===== KOTLIN TTS CONFIG CLASSES ====="
+          grep -rhn -E 'class OfflineTts[A-Za-z]*ModelConfig' "$D" | head -20
+          echo "===== COMPILE ERRORS ====="
+          grep -E '^e: ' /tmp/build.log | sed 's#file:///[^ ]*/##' | head -30
+          echo "===== CLONING API ====="
+          grep -rn -A12 -E 'class GenerationConfig' "$D" | head -20
+          grep -rn 'fun generate' "$D" | head
+
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
 
       - uses: actions/upload-artifact@v4
         with:

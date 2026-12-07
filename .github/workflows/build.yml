@@ -1,22 +1,34 @@
-name: Build APK from zip
+name: Build APK
 on:
   workflow_dispatch: {}
   push:
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Unzip the newest uploaded source
+      - name: Find project (newest zip, or project files in repo)
         run: |
-          ZIP=$(ls -t *.zip | head -1)
-          echo "Using $ZIP"
-          mkdir -p /tmp/proj
-          unzip -q "$ZIP" -d /tmp/proj
-          ROOT=$(dirname "$(find /tmp/proj -name settings.gradle.kts | head -1)")
+          ZIP=$(for f in *.zip; do [ -e "$f" ] && echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -1 | cut -d' ' -f2-)
+          if [ -n "$ZIP" ]; then
+            echo "Using zip: $ZIP"
+            mkdir -p /tmp/proj && unzip -q "$ZIP" -d /tmp/proj
+            ROOT=$(dirname "$(find /tmp/proj -name settings.gradle.kts | head -1)")
+          else
+            ROOT="$GITHUB_WORKSPACE"
+          fi
+          echo "Project root: $ROOT"
           echo "ROOT=$ROOT" >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@v4
@@ -28,19 +40,112 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Fetch sherpa-onnx native libs and Kotlin API
+      - name: Fetch sherpa-onnx (native libs + Kotlin API, same version)
         run: |
           TAG=$(gh release view --repo k2-fsa/sherpa-onnx --json tagName -q .tagName)
-          echo "sherpa-onnx $TAG"
+          echo "sherpa-onnx $TAG" | tee /tmp/tag.txt
           mkdir -p /tmp/sh/x
           gh release download "$TAG" --repo k2-fsa/sherpa-onnx --pattern '*-android.tar.bz2' --dir /tmp/sh
           tar xjf /tmp/sh/*-android.tar.bz2 -C /tmp/sh/x
           J=$(find /tmp/sh/x -type d -name jniLibs | head -1)
-          mkdir -p "$ROOT/app/src/main/jniLibs"
-          cp -r "$J"/* "$ROOT/app/src/main/jniLibs/"
+          mkdir -p "$ROOT/app/src/main/jniLibs" && cp -r "$J"/* "$ROOT/app/src/main/jniLibs/"
           git clone --depth 1 --branch "$TAG" https://github.com/k2-fsa/sherpa-onnx /tmp/sherpa-src
           mkdir -p "$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx"
           cp /tmp/sherpa-src/sherpa-onnx/kotlin-api/*.kt "$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx/"
+
+      - name: Auto-adapt app to the real sherpa-onnx API and latest model files
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import re, os, subprocess, json
+          ROOT = os.environ['ROOT']
+          D = ROOT + '/app/src/main/java/com/k2fsa/sherpa/onnx'
+          MA = ROOT + '/app/src/main/java/com/myvoice/tts/MainActivity.kt'
+          log = []
+          def say(s): log.append(s); print(s)
+
+          def gh(*a):
+              try:
+                  r = subprocess.run(['gh', *a], capture_output=True, text=True, timeout=120)
+                  return r.stdout
+              except Exception as e:
+                  return ''
+
+          def assets(tag):
+              rid = gh('api', f'repos/k2-fsa/sherpa-onnx/releases/tags/{tag}', '-q', '.id').strip()
+              if not rid: return []
+              return gh('api', '--paginate', f'repos/k2-fsa/sherpa-onnx/releases/{rid}/assets?per_page=100', '-q', '.[].name').split()
+
+          def pick_model(A):
+              z = [a for a in A if re.search('zipvoice', a, re.I) and a.endswith('.tar.bz2')]
+              z.sort(key=lambda a: ('-en' not in a, 'distill' in a, 'int8' not in a, len(a)))
+              return z[0] if z else None
+
+          tts = open(D + '/Tts.kt').read()
+          classes = {m.group(1): re.sub(r'//.*', '', m.group(2)) for m in re.finditer(r'data class (\w+)\((.*?)\n\)', tts, re.S)}
+          say('Config classes: ' + ', '.join(n for n in classes if 'Tts' in n))
+          zname = next((n for n in classes if re.search('zip', n, re.I) and 'Model' in n and 'Config' in n), None)
+          src = open(MA).read()
+
+          if zname:
+              fields = re.findall(r'(?:var|val)\s+(\w+)\s*:\s*([\w<>\?\.]+)', classes[zname])
+              say(f'{zname} fields: ' + ', '.join(f'{n}:{t}' for n, t in fields))
+              param = None
+              for n, t in re.findall(r'(?:var|val)\s+(\w+)\s*:\s*([\w<>\?\.]+)', classes.get('OfflineTtsModelConfig', '')):
+                  if t.rstrip('?') == zname: param = n
+              def val(n):
+                  k = n.lower()
+                  if 'vocoder' in k: return 'File(modelDir, "vocos_24khz.onnx").path'
+                  if 'token' in k: return 'File(md, "tokens.txt").path'
+                  if 'pinyin' in k: return 'File(md, "pinyin.raw").takeIf { it.exists() }?.path ?: ""'
+                  if 'data' in k: return 'File(md, "espeak-ng-data").path'
+                  if 'text' in k and ('model' in k or 'enc' in k): return 'find("text_encoder", "text")'
+                  if 'flow' in k or 'fm' in k or 'decoder' in k: return 'find("fm_decoder", "decoder", "flow")'
+                  if 'encoder' in k: return 'find("text_encoder", "encoder")'
+                  return None
+              args = [f'            {n} = {v}' for n, t in fields if t.startswith('String') and (v := val(n))]
+              say(f'Model param in OfflineTtsModelConfig: {param}')
+              if param and args:
+                  new = ('    private fun loadEngine() {\n'
+                         '        val md = modelDir.walkTopDown().first { it.name == "tokens.txt" }.parentFile!!\n'
+                         '        fun find(vararg keys: String): String {\n'
+                         '            for (k in keys) {\n'
+                         '                val f = modelDir.walkTopDown().filter { it.isFile && it.name.endsWith(".onnx") && !it.name.contains("vocos") && it.name.contains(k) }\n'
+                         '                    .sortedBy { if (it.name.contains("int8")) 0 else 1 }.firstOrNull()\n'
+                         '                if (f != null) return f.path\n'
+                         '            }\n'
+                         '            return ""\n'
+                         '        }\n'
+                         f'        val zv = {zname}(\n' + ',\n'.join(args) + '\n        )\n'
+                         f'        tts = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig({param} = zv, numThreads = 4, debug = false, provider = "cpu")))\n'
+                         '    }\n\n    // ---------- recording ----------')
+                  src2, n = re.subn(r'    private fun loadEngine\(\) \{.*?\n    \}\n\n    // ---------- recording ----------', lambda m: new, src, flags=re.S)
+                  say('Patched loadEngine to real API names' if n else 'WARNING: could not find loadEngine to patch')
+                  src = src2
+          else:
+              say('WARNING: no ZipVoice config class in this sherpa-onnx version')
+
+          A = assets('tts-models')
+          say(f'tts-models assets found: {len(A)}')
+          m = pick_model(A)
+          if m:
+              url = f'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{m}'
+              src = re.sub(r'const val MODEL_URL = ".*?"', lambda _: f'const val MODEL_URL = "{url}"', src)
+              steps = 4 if 'distill' in m else 16
+              src = re.sub(r'numSteps = \d+', f'numSteps = {steps}', src)
+              say(f'Model: {m} (numSteps {steps})')
+          else:
+              say('WARNING: no ZipVoice model asset found; keeping default URL')
+          V = assets('vocoder-models')
+          v = next((a for a in V if a == 'vocos_24khz.onnx'), None) or next((a for a in V if re.search('vocos.*24', a)), None)
+          if v:
+              src = re.sub(r'const val VOCODER_URL = ".*?"', lambda _: f'const val VOCODER_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/{v}"', src)
+              say(f'Vocoder: {v}')
+          else:
+              say('WARNING: vocoder asset not found; keeping default URL')
+          open(MA, 'w').write(src)
+          open('/tmp/patch.log', 'w').write('\n'.join(log))
+          PY
 
       - name: Build debug APK
         id: build
@@ -50,26 +155,33 @@ jobs:
           gradle :app:assembleDebug --no-daemon --console=plain 2>&1 | tee /tmp/build.log
           exit ${PIPESTATUS[0]}
 
-      - name: Report (screenshot this step)
+      - name: Publish APK as a GitHub Release (tap to download, no unzip)
+        if: steps.build.outcome == 'success'
+        run: |
+          cp "$ROOT/app/build/outputs/apk/debug/app-debug.apk" MyVoiceTTS.apk
+          gh release create "build-${{ github.run_number }}" MyVoiceTTS.apk \
+            --repo "${{ github.repository }}" \
+            --title "MyVoiceTTS build ${{ github.run_number }}" \
+            --notes "Download MyVoiceTTS.apk below and install it."
+
+      - name: Summary
         if: always()
         run: |
-          D="$ROOT/app/src/main/java/com/k2fsa/sherpa/onnx"
-          echo "===== TTS MODELS THAT SUPPORT VOICE CLONING ====="
-          gh release view tts-models --repo k2-fsa/sherpa-onnx --json assets -q '.assets[].name' | grep -iE 'zipvoice|pocket|f5|cosy|qwen|clone|zero|chatter|xtts' | head -30
-          echo "===== KOTLIN TTS CONFIG CLASSES ====="
-          grep -rhn -E 'class OfflineTts[A-Za-z]*ModelConfig' "$D" | head -20
-          echo "===== COMPILE ERRORS ====="
-          grep -E '^e: ' /tmp/build.log | sed 's#file:///[^ ]*/##' | head -30
-          echo "===== CLONING API ====="
-          grep -rn -A12 -E 'class GenerationConfig' "$D" | head -20
-          grep -rn 'fun generate' "$D" | head
+          {
+          if [ "${{ steps.build.outcome }}" = "success" ]; then
+            echo "## BUILD OK"
+            echo "Get the APK: https://github.com/${{ github.repository }}/releases/latest"
+          else
+            echo "## BUILD FAILED"
+          fi
+          echo '```'
+          cat /tmp/patch.log 2>/dev/null
+          echo "--- compile errors ---"
+          grep -E '^e: ' /tmp/build.log 2>/dev/null | sed 's#file:///[^ ]*/##' | head -15
+          echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail if build failed
         if: steps.build.outcome == 'failure'
         run: exit 1
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MyVoiceTTS-apk
-          path: ${{ env.ROOT }}/app/build/outputs/apk/debug/app-debug.apk
-          
+        
